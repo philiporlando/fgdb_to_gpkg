@@ -52,10 +52,48 @@ To use from the command line, simply call the `fgdb-to-gpkg` command with the pa
 fgdb-to-gpkg <input_fgdb_path> <output_gpkg_path>
 ```
 
+#### Inspecting a File GeoDatabase
+
+Use `list` to see what a File GeoDatabase contains without exporting anything:
+
+```bash
+fgdb-to-gpkg list <input_fgdb_path>
+# Layer           Geometry         Features  Fields  CRS        Extent
+# --------------  ---------------  --------  ------  ---------  ----------------------------------------
+# land            MultiPolygon          127       3  EPSG:4326  -180.0000, -90.0000, 180.0000, 83.6451
+# coastlines_old  MultiLineString       127       1  EPSG:4326  -180.0000, -90.0000, 180.0000, 83.6451
+# lookup          (table)                 2       1
+```
+
+Add `--json` for machine-readable output, and `--include`/`--exclude` to narrow the list.
+
+#### Selective exports
+
+| Option | Description |
+| --- | --- |
+| `--include PATTERN` | Only export layers matching a wildcard pattern (`*`, `?`, `[abc]`). Case-insensitive. Repeatable. |
+| `--exclude PATTERN` | Skip layers matching a wildcard pattern. Case-insensitive. Repeatable. |
+| `--where SQL` | SQL `WHERE` clause applied to every exported layer. Combine with `--include` when the column only exists in some layers. |
+| `--clip BBOX_OR_FILE` | Clip features to a bounding box `minx,miny,maxx,maxy` (in each layer's CRS) or to the geometries of any vector file (reprojected to each layer's CRS). Attribute tables are copied unchanged. |
+| `--dry-run` | Print which layers would be exported and skipped, then exit without writing anything. |
+
+```bash
+# Preview which layers would be exported
+fgdb-to-gpkg input.gdb output.gpkg --include "roads_*" --exclude "*_old" --dry-run
+
+# Export only matching features within a bounding box
+# (use --clip=... when the box starts with a negative number)
+fgdb-to-gpkg input.gdb output.gpkg --include "parcels" --where "ACRES > 5" --clip=-123.2,45.4,-122.4,45.7
+
+# Clip every layer to a study area polygon
+fgdb-to-gpkg input.gdb output.gpkg --clip study_area.geojson
+```
+
 See the help menu for more details:
 
 ```bash
 fgdb-to-gpkg --help
+fgdb-to-gpkg list --help
 ```
 
 ### Module Usage
@@ -71,6 +109,26 @@ input_fgdb_path = "/path/to/my_fgdb.gdb"
 output_gpkg_path = "/path/to/my_gpkg.gpkg"
 
 fgdb_to_gpkg(input_fgdb_path, output_gpkg_path)
+
+# Selective export: same options as the command line
+fgdb_to_gpkg(
+    input_fgdb_path,
+    output_gpkg_path,
+    include=["roads_*"],
+    exclude=["*_old"],
+    where="LANES >= 2",
+    # bbox tuple, vector file path, shapely geometry, or GeoDataFrame
+    clip=(-123.2, 45.4, -122.4, 45.7),
+)
+```
+
+To inspect a File GeoDatabase programmatically:
+
+```python
+from fgdb_to_gpkg import inspect_fgdb
+
+for layer in inspect_fgdb(input_fgdb_path):
+    print(layer["name"], layer["geometry_type"], layer["feature_count"], layer["crs"])
 ```
 
 See the help menu for more details:

@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 import warnings
@@ -6,7 +7,10 @@ from typing import Literal
 
 import geodatasets
 import geopandas as gpd
+import pandas as pd
+import pyogrio
 import pytest
+from shapely.geometry import box
 from shapely.geometry.multipolygon import MultiPolygon
 from shapely.geometry.polygon import Polygon
 
@@ -14,7 +18,11 @@ from fgdb_to_gpkg import (
     convert_layer,
     fgdb_to_gpkg,
     get_layer_lists,
+    inspect_fgdb,
+    main,
     remove_gpkg_if_overwrite,
+    resolve_clip,
+    select_layers,
 )
 
 
@@ -149,3 +157,150 @@ def test_fgdb_to_gpkg_missing_inputs():
     # Test that a type error is raised when no positional arguments are passed
     with pytest.raises(TypeError):
         fgdb_to_gpkg()
+
+
+def test_select_layers():
+    layers = ["Roads", "roads_old", "Parcels", "rivers"]
+    assert select_layers(layers) == (layers, [])
+    assert select_layers(layers, include=["road*"]) == (
+        ["Roads", "roads_old"],
+        ["Parcels", "rivers"],
+    )
+    assert select_layers(layers, exclude=["*_old"]) == (
+        ["Roads", "Parcels", "rivers"],
+        ["roads_old"],
+    )
+    assert select_layers(layers, include=["r*"], exclude=["ROADS_?LD"]) == (
+        ["Roads", "rivers"],
+        ["roads_old", "Parcels"],
+    )
+
+
+def test_resolve_clip(tmp_path):
+    assert resolve_clip("-10,35,30,60") == (-10.0, 35.0, 30.0, 60.0)
+    assert resolve_clip([0, 0, 1, 1]) == (0.0, 0.0, 1.0, 1.0)
+    with pytest.raises(ValueError):
+        resolve_clip("30,35,-10,60")
+    with pytest.raises(FileNotFoundError):
+        resolve_clip(str(tmp_path / "missing.gpkg"))
+    mask = resolve_clip(box(0, 0, 1, 1))
+    assert isinstance(mask, gpd.GeoSeries) and len(mask) == 1
+
+
+def test_inspect_fgdb(setup_fgdb_gpkg: tuple[str, str, list[str]]):
+    fgdb_path, _, layers = setup_fgdb_gpkg
+    info = inspect_fgdb(fgdb_path)
+    expected = gpd.read_file(fgdb_path, layer=layers[0])
+    assert [layer["name"] for layer in info] == layers
+    for layer in info:
+        assert layer["geometry_type"] == "MultiPolygon"
+        assert layer["feature_count"] == len(expected)
+        assert layer["crs"] == "EPSG:4326"
+        assert "layer_name" in layer["fields"]
+        assert layer["field_count"] == len(layer["fields"])
+        assert layer["extent"] == pytest.approx(tuple(expected.total_bounds))
+
+
+def test_inspect_fgdb_nonexistent():
+    with pytest.raises(FileNotFoundError):
+        inspect_fgdb("nonexistent.gdb")
+
+
+def test_fgdb_to_gpkg_include_exclude(setup_fgdb_gpkg: tuple[str, str, list[str]]):
+    fgdb_path, gpkg_path, _ = setup_fgdb_gpkg
+    exported = fgdb_to_gpkg(
+        fgdb_path, gpkg_path, include=["LAYER*"], exclude=["layer2"]
+    )
+    assert exported == ["layer1", "layer3"]
+    assert set(pyogrio.list_layers(gpkg_path)[:, 0]) == {"layer1", "layer3"}
+
+
+def test_fgdb_to_gpkg_dry_run(setup_fgdb_gpkg: tuple[str, str, list[str]], capsys):
+    fgdb_path, gpkg_path, _ = setup_fgdb_gpkg
+    exported = fgdb_to_gpkg(fgdb_path, gpkg_path, exclude=["layer3"], dry_run=True)
+    assert exported == ["layer1", "layer2"]
+    assert not os.path.exists(gpkg_path)
+    out = capsys.readouterr().out
+    assert "Exporting 2 of 3 layers" in out
+    assert "Skipping 1 layer:" in out and "- layer3" in out
+
+
+def test_fgdb_to_gpkg_no_matches_keeps_existing_gpkg(
+    setup_fgdb_gpkg: tuple[str, str, list[str]],
+):
+    fgdb_path, gpkg_path, _ = setup_fgdb_gpkg
+    fgdb_to_gpkg(fgdb_path, gpkg_path)
+    with pytest.warns(UserWarning, match="No layers matched"):
+        assert fgdb_to_gpkg(fgdb_path, gpkg_path, include=["nope*"]) == []
+    # The existing GeoPackage must not be deleted when nothing is selected
+    assert len(pyogrio.list_layers(gpkg_path)) == 3
+
+
+def test_fgdb_to_gpkg_where(setup_fgdb_gpkg: tuple[str, str, list[str]]):
+    fgdb_path, gpkg_path, _ = setup_fgdb_gpkg
+    fgdb_to_gpkg(fgdb_path, gpkg_path, include=["layer1"], where="scalerank = 0")
+    full = gpd.read_file(fgdb_path, layer="layer1")
+    filtered = gpd.read_file(gpkg_path, layer="layer1")
+    assert 0 < len(filtered) < len(full)
+    assert (filtered["scalerank"] == 0).all()
+
+
+def test_fgdb_to_gpkg_clip_bbox(setup_fgdb_gpkg: tuple[str, str, list[str]]):
+    fgdb_path, gpkg_path, _ = setup_fgdb_gpkg
+    bbox = (-10.0, 35.0, 30.0, 60.0)
+    fgdb_to_gpkg(fgdb_path, gpkg_path, include=["layer1"], clip="-10,35,30,60")
+    full = gpd.read_file(fgdb_path, layer="layer1")
+    clipped = gpd.read_file(gpkg_path, layer="layer1")
+    assert 0 < len(clipped) < len(full)
+    minx, miny, maxx, maxy = clipped.total_bounds
+    assert minx >= bbox[0] and miny >= bbox[1] and maxx <= bbox[2] and maxy <= bbox[3]
+
+
+def test_fgdb_to_gpkg_clip_file_reprojects(
+    setup_fgdb_gpkg: tuple[str, str, list[str]],
+):
+    fgdb_path, gpkg_path, _ = setup_fgdb_gpkg
+    clip_path = os.path.join(os.path.dirname(gpkg_path), "clip.gpkg")
+    clip_4326 = gpd.GeoDataFrame(geometry=[box(-10, 35, 30, 60)], crs=4326)
+    clip_4326.to_crs(3857).to_file(clip_path, driver="GPKG")
+
+    fgdb_to_gpkg(fgdb_path, gpkg_path, include=["layer1"], clip=clip_path)
+    clipped = gpd.read_file(gpkg_path, layer="layer1")
+    assert len(clipped) > 0
+    minx, miny, maxx, maxy = clipped.total_bounds
+    tol = 1e-6
+    assert minx >= -10 - tol and miny >= 35 - tol
+    assert maxx <= 30 + tol and maxy <= 60 + tol
+
+
+def test_fgdb_to_gpkg_clip_copies_attribute_tables(
+    setup_fgdb_gpkg: tuple[str, str, list[str]],
+):
+    fgdb_path, gpkg_path, _ = setup_fgdb_gpkg
+    table = pd.DataFrame({"name": ["a", "b", "c"]})
+    pyogrio.write_dataframe(
+        table, fgdb_path, layer="lookup", driver="OpenFileGDB", append=True
+    )
+    fgdb_to_gpkg(fgdb_path, gpkg_path, include=["lookup"], clip=(0, 0, 1, 1))
+    result = gpd.read_file(gpkg_path, layer="lookup")
+    assert list(result["name"]) == ["a", "b", "c"]
+
+
+def test_cli_list(setup_fgdb_gpkg: tuple[str, str, list[str]], capsys):
+    fgdb_path, _, layers = setup_fgdb_gpkg
+    main(["list", fgdb_path])
+    out = capsys.readouterr().out
+    assert out.splitlines()[0].split()[:3] == ["Layer", "Geometry", "Features"]
+    for layer in layers:
+        assert layer in out
+
+    main(["list", fgdb_path, "--json", "--exclude", "layer2"])
+    data = json.loads(capsys.readouterr().out)
+    assert [layer["name"] for layer in data] == ["layer1", "layer3"]
+    assert data[0]["crs"] == "EPSG:4326"
+
+
+def test_cli_convert_with_filters(setup_fgdb_gpkg: tuple[str, str, list[str]]):
+    fgdb_path, gpkg_path, _ = setup_fgdb_gpkg
+    main([fgdb_path, gpkg_path, "--include", "layer2", "--clip=-10,35,30,60"])
+    assert list(pyogrio.list_layers(gpkg_path)[:, 0]) == ["layer2"]
