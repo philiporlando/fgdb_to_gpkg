@@ -1,8 +1,10 @@
 import json
 import os
+import sqlite3
 import tempfile
 import warnings
 import zipfile
+from contextlib import closing
 from typing import Literal
 
 import geodatasets
@@ -136,6 +138,48 @@ def test_nonexistent_fgdb(setup_fgdb_gpkg: tuple[str, str, Literal["test_fc"]]):
     nonexistent_fgdb_path = "nonexistent.fgdb"
     with pytest.raises(FileNotFoundError):
         fgdb_to_gpkg(nonexistent_fgdb_path, gpkg_path, overwrite=False)
+
+
+def test_failed_overwrite_preserves_existing_geopackage(tmp_path):
+    fgdb_path = tmp_path / "source.gdb"
+    gpkg_path = tmp_path / "target.gpkg"
+    parcels = gpd.GeoDataFrame(
+        {"ACRES": [6.0]}, geometry=[box(0, 0, 1, 1)], crs="EPSG:4326"
+    )
+    roads = parcels.rename(columns={"ACRES": "LANES"})
+    parcels.to_file(fgdb_path, layer="Parcels", driver="OpenFileGDB")
+    roads.to_file(fgdb_path, layer="Roads", driver="OpenFileGDB")
+    parcels.to_file(gpkg_path, layer="reviewed_assets", driver="GPKG")
+    original = gpkg_path.read_bytes()
+
+    with pytest.raises(ValueError, match="Invalid SQL query"):
+        fgdb_to_gpkg(str(fgdb_path), str(gpkg_path), overwrite=True, where="ACRES > 5")
+
+    assert gpkg_path.read_bytes() == original
+    assert set(gpd.list_layers(gpkg_path)["name"]) == {"reviewed_assets"}
+    assert not list(tmp_path.glob(".fgdb-to-gpkg-*"))
+
+
+def test_overwrite_does_not_replace_geopackage_with_wal(tmp_path):
+    fgdb_path = tmp_path / "source.gdb"
+    gpkg_path = tmp_path / "target.gpkg"
+    features = gpd.GeoDataFrame(geometry=[box(0, 0, 1, 1)], crs="EPSG:4326")
+    features.to_file(fgdb_path, layer="incoming", driver="OpenFileGDB")
+    features.to_file(gpkg_path, layer="current", driver="GPKG")
+
+    with closing(sqlite3.connect(gpkg_path)) as conn:
+        assert conn.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        conn.execute("CREATE TABLE notes (text TEXT)")
+        conn.execute("INSERT INTO notes VALUES ('reviewed')")
+        conn.commit()
+        assert gpkg_path.with_suffix(".gpkg-wal").exists()
+
+        with pytest.raises(OSError, match="SQLite journal files"):
+            fgdb_to_gpkg(str(fgdb_path), str(gpkg_path), overwrite=True)
+
+        assert conn.execute("SELECT text FROM notes").fetchall() == [("reviewed",)]
+
+    assert set(gpd.list_layers(gpkg_path)["name"]) == {"current", "notes"}
 
 
 def test_layer_already_exists(setup_fgdb_gpkg: tuple[str, str, Literal["test_fc"]]):
