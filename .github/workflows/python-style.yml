@@ -21,7 +21,6 @@ jobs:
         python-version: ${{ matrix.python-version }}
     - name: Install Dependencies
       run: |
-        pip install ruff
+        pip install ruff==0.17.8
     - name: Lint with Ruff
       run: ruff check .
-      continue-on-error: true
