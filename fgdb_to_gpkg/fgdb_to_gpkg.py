@@ -34,18 +34,28 @@ def remove_gpkg_if_overwrite(gpkg_path: str, overwrite: bool) -> None:
         os.remove(gpkg_path)
 
 
+def _check_sqlite_journals(gpkg_path: str) -> None:
+    for suffix in ("-journal", "-wal", "-shm"):
+        journal = f"{gpkg_path}{suffix}"
+        if os.path.exists(journal):
+            raise OSError(
+                f"{journal} exists. Close any application using the GeoPackage, "
+                "or open it in SQLite or QGIS to recover it, then retry."
+            )
+
+
 @contextmanager
 def _export_destination(gpkg_path: str, overwrite: bool) -> Iterator[str]:
     if not overwrite or not os.path.exists(gpkg_path):
         yield gpkg_path
         return
 
+    _check_sqlite_journals(gpkg_path)
     parent = os.path.dirname(os.path.abspath(gpkg_path))
     with tempfile.TemporaryDirectory(prefix=".fgdb-to-gpkg-", dir=parent) as staging:
         staged_gpkg = os.path.join(staging, os.path.basename(gpkg_path))
         yield staged_gpkg
-        if any(os.path.exists(f"{gpkg_path}{suffix}") for suffix in ("-journal", "-wal", "-shm")):
-            raise OSError(f"Cannot replace a GeoPackage with SQLite journal files: {gpkg_path}")
+        _check_sqlite_journals(gpkg_path)
         os.replace(staged_gpkg, gpkg_path)
 
 
@@ -337,14 +347,14 @@ def fgdb_to_gpkg(
         _, layer_list = get_layer_lists(fgdb_path, gpkg_path, overwrite)
 
         with (
-            _export_destination(gpkg_path, overwrite) as destination,
+            _export_destination(gpkg_path, overwrite) as output_gpkg_path,
             tqdm(total=len(selected), desc="Converting layers") as progress_bar,
         ):
             for fc in selected:
                 convert_layer(
                     fc,
                     fgdb_path,
-                    destination,
+                    output_gpkg_path,
                     overwrite,
                     layer_list,
                     where=where,

@@ -5,6 +5,7 @@ import tempfile
 import warnings
 import zipfile
 from contextlib import closing
+from importlib import import_module
 from typing import Literal
 
 import geodatasets
@@ -160,7 +161,7 @@ def test_failed_overwrite_preserves_existing_geopackage(tmp_path):
     assert not list(tmp_path.glob(".fgdb-to-gpkg-*"))
 
 
-def test_overwrite_does_not_replace_geopackage_with_wal(tmp_path):
+def test_overwrite_does_not_replace_geopackage_with_wal(tmp_path, mocker):
     fgdb_path = tmp_path / "source.gdb"
     gpkg_path = tmp_path / "target.gpkg"
     features = gpd.GeoDataFrame(geometry=[box(0, 0, 1, 1)], crs="EPSG:4326")
@@ -174,12 +175,36 @@ def test_overwrite_does_not_replace_geopackage_with_wal(tmp_path):
         conn.commit()
         assert gpkg_path.with_suffix(".gpkg-wal").exists()
 
-        with pytest.raises(OSError, match="SQLite journal files"):
+        convert = mocker.spy(import_module("fgdb_to_gpkg.fgdb_to_gpkg"), "convert_layer")
+        with pytest.raises(OSError) as exc:
             fgdb_to_gpkg(str(fgdb_path), str(gpkg_path), overwrite=True)
 
+        convert.assert_not_called()
+        assert "target.gpkg-wal" in str(exc.value)
         assert conn.execute("SELECT text FROM notes").fetchall() == [("reviewed",)]
 
     assert set(gpd.list_layers(gpkg_path)["name"]) == {"current", "notes"}
+
+
+def test_overwrite_rechecks_journal_after_conversion(tmp_path, mocker):
+    fgdb_path = tmp_path / "source.gdb"
+    gpkg_path = tmp_path / "target.gpkg"
+    features = gpd.GeoDataFrame(geometry=[box(0, 0, 1, 1)], crs="EPSG:4326")
+    features.to_file(fgdb_path, layer="incoming", driver="OpenFileGDB")
+    features.to_file(gpkg_path, layer="current", driver="GPKG")
+    original = gpkg_path.read_bytes()
+
+    def convert_and_create_journal(*args, **kwargs):
+        convert_layer(*args, **kwargs)
+        gpkg_path.with_suffix(".gpkg-journal").touch()
+
+    module = import_module("fgdb_to_gpkg.fgdb_to_gpkg")
+    mocker.patch.object(module, "convert_layer", convert_and_create_journal)
+    with pytest.raises(OSError, match=r"target\.gpkg-journal"):
+        fgdb_to_gpkg(str(fgdb_path), str(gpkg_path), overwrite=True)
+
+    assert gpkg_path.read_bytes() == original
+    assert not list(tmp_path.glob(".fgdb-to-gpkg-*"))
 
 
 def test_layer_already_exists(setup_fgdb_gpkg: tuple[str, str, Literal["test_fc"]]):
