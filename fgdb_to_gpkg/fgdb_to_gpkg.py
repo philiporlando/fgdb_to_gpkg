@@ -3,8 +3,10 @@ import fnmatch
 import json
 import os
 import sys
+import tempfile
 import warnings
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from typing import Any
 
 import fiona
@@ -30,6 +32,31 @@ def remove_gpkg_if_overwrite(gpkg_path: str, overwrite: bool) -> None:
     """
     if os.path.exists(gpkg_path) and overwrite:
         os.remove(gpkg_path)
+
+
+def _check_sqlite_journals(gpkg_path: str) -> None:
+    for suffix in ("-journal", "-wal", "-shm"):
+        journal = f"{gpkg_path}{suffix}"
+        if os.path.exists(journal):
+            raise OSError(
+                f"{journal} exists. Close any application using the GeoPackage, "
+                "or open it in SQLite or QGIS to recover it, then retry."
+            )
+
+
+@contextmanager
+def _export_destination(gpkg_path: str, overwrite: bool) -> Iterator[str]:
+    if not overwrite or not os.path.exists(gpkg_path):
+        yield gpkg_path
+        return
+
+    _check_sqlite_journals(gpkg_path)
+    parent = os.path.dirname(os.path.abspath(gpkg_path))
+    with tempfile.TemporaryDirectory(prefix=".fgdb-to-gpkg-", dir=parent) as staging:
+        staged_gpkg = os.path.join(staging, os.path.basename(gpkg_path))
+        yield staged_gpkg
+        _check_sqlite_journals(gpkg_path)
+        os.replace(staged_gpkg, gpkg_path)
 
 
 def get_layer_lists(
@@ -282,7 +309,8 @@ def fgdb_to_gpkg(
     :param gpkg_path: file path of an OGC GeoPackage (.gpkg)
     :type gpkg_path: str
 
-    :param overwrite: overwrites existing GeoPackage before copying over new layers if True, defaults to True
+    :param overwrite: replaces an existing GeoPackage after all selected layers have been copied,
+        defaults to True
     :type overwrite: bool
 
     :param include: wildcard patterns of layers to export (case-insensitive); all layers if None
@@ -316,15 +344,17 @@ def fgdb_to_gpkg(
         if clip is not None:
             clip = resolve_clip(clip)  # read a clip file once, not once per layer
 
-        remove_gpkg_if_overwrite(gpkg_path, overwrite)
         _, layer_list = get_layer_lists(fgdb_path, gpkg_path, overwrite)
 
-        with tqdm(total=len(selected), desc="Converting layers") as progress_bar:
+        with (
+            _export_destination(gpkg_path, overwrite) as output_gpkg_path,
+            tqdm(total=len(selected), desc="Converting layers") as progress_bar,
+        ):
             for fc in selected:
                 convert_layer(
                     fc,
                     fgdb_path,
-                    gpkg_path,
+                    output_gpkg_path,
                     overwrite,
                     layer_list,
                     where=where,
@@ -421,7 +451,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--overwrite",
         action="store_true",
-        help="deletes an existing GeoPackage before copying layers from File GeoDataBase.",
+        help="replace an existing GeoPackage after all selected layers are exported",
     )
     parser.add_argument(
         "--include",
